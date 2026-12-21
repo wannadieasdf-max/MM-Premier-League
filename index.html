@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Local Cup Scorer</title>
+<meta name="claude:search" content="A cricket tournament scoring app. Score ball by ball, see batter strike rates, bowler figures and over-by-over totals, and keep a points table with net run rate. Styled like a ground scoreboard.">
+<style>
+:root{color-scheme:light;--bg:#eef3ee;--card:#fff;--ink:#13261b;--line:#c5d3c8;--board:#14432a;--on:#fff;--ball:#a3232f;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0e1a13;--card:#16261c;--ink:#e8f1ea;--line:#31483a;--board:#1d5737}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#0e1a13;--card:#16261c;--ink:#e8f1ea;--line:#31483a;--board:#1d5737}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:12px}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:12px}.tiles b{font-size:1.8rem}
+h1{font-size:1.4rem}h2{font-size:1.05rem;margin:20px 0 6px}
+input,select,button{font:inherit;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+input,select{width:100%;box-sizing:border-box;margin:4px 0}
+button{cursor:pointer;font-weight:600}
+.go{background:var(--board);color:var(--on)}.out{background:var(--ball);color:#fff}
+.board{background:var(--board);color:var(--on);padding:14px;border-radius:10px}
+.board b{font-size:2.6rem;font-variant-numeric:tabular-nums}
+.pad{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:8px 0}
+.wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;background:var(--card);font-variant-numeric:tabular-nums}
+td,th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+td:first-child,th:first-child{text-align:left}
+/* Navy and gold theme */
+:root:root:root{color-scheme:dark;--bg:#101827;--card:#1e293b;--ink:#fff;--line:#475569;--board:#172554;--on:#fff;--ball:#dc2626}
+*{box-sizing:border-box}
+body{font-family:Arial,sans-serif}
+main{max-width:900px;padding:20px}
+main>h1{text-align:center;padding:25px 10px;background:#172b45;border-radius:14px;color:#f5c542;font-size:27px;margin:0 0 20px}
+h2{color:#facc15}
+.board{text-align:center;background:linear-gradient(135deg,#075985,#172554);padding:30px 15px;border-radius:18px;margin-bottom:20px}
+.board b{display:inline-block;font-size:65px;color:#facc15;margin:10px}
+.board.tiles b{font-size:36px;margin:0}
+input,select{padding:12px;border-radius:8px;background:#0f172a;font-size:16px}
+button,button.go{padding:16px 10px;border:0;border-radius:9px;background:#2563eb;color:#fff;font-size:17px;font-weight:bold}
+button:active{transform:scale(.96)}
+.pad{grid-template-columns:repeat(3,1fr);gap:12px}
+#undo{width:100%;margin-top:18px;background:#d97706}
+button.out{width:100%;margin-top:12px;background:#dc2626}
+@media(max-width:480px){main{padding:12px}main>h1{font-size:22px}.board b{font-size:52px}}
+#brand{max-width:860px;margin:12px auto 0;text-align:center;padding:18px 10px;background:#172b45;border-radius:14px}
+#brand img{max-width:140px;max-height:140px}
+#brand h1{color:#f5c542;font-size:27px;margin:6px 0 0}
+</style>
+</head>
+<body>
+<p id="sync" role="status" style="text-align:center;margin:8px"></p>
+<header id="brand"></header>
+<main id="app"></main>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script>
+const KEY='localcup';
+let S={m:null,res:[]};
+try{S=JSON.parse(localStorage.getItem(KEY))||S}catch(e){}
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ov=b=>Math.floor(b/6)+'.'+b%6;
+let db=null,role=null,ready=false,busy=false,sent='';
+const note=t=>{$('sync').textContent=t};
+async function push(){
+  if(!ready||busy)return;
+  const json=JSON.stringify(S);
+  if(json===sent)return;
+  busy=true;let ok=false;
+  try{await db.doc('live/state').set({json});sent=json;ok=true;note('Live score is being shared')}
+  catch(e){note('Latest score not sent to spectators. Check your internet.')}
+  busy=false;if(ok)push();
+}
+const save=()=>{if(role!=='scorer')return;try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}push()};
+const table=(head,rows)=>`<div class="wrap"><table><tr>${head.map(h=>`<th>${h}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</table></div>`;
+
+function play(events){
+  const I={r:0,w:0,b:0,x:0,bat:new Map,bowl:new Map,overs:[],s:null,n:null,bw:null,last:null};
+  let cur=null;
+  for(const e of events){
+    if(e.name){
+      I[e.slot]=e.name;
+      if(e.slot==='bw'){if(!I.bowl.has(e.name))I.bowl.set(e.name,{b:0,r:0,w:0,m:0});}
+      else I.bat.set(e.name,{r:0,b:0,f:0,x:0,out:''});
+      continue;
+    }
+    const {run,type,wk}=e, bat=I.bat.get(I.s), bw=I.bowl.get(I.bw);
+    const legal=type!=='wd'&&type!=='nb';
+    const off=type===''||type==='nb';
+    const total=run+(legal?0:1);
+    const charged=type==='b'||type==='lb'?0:total;
+    if(!cur){cur={bowler:I.bw,r:0,w:0,balls:[],c:0};I.overs.push(cur);}
+    I.r+=total; if(type)I.x+=total-(off?run:0);
+    bw.r+=charged; cur.c+=charged; cur.r+=total;
+    if(type!=='wd')bat.b++;
+    if(off){bat.r+=run;if(run===4)bat.f++;if(run===6)bat.x++;}
+    cur.balls.push((wk?'W ':'')+(type?run+type:wk&&!run?'':run));
+    let gone=null;
+    if(wk){
+      I.w++;cur.w++;
+      gone=wk==='Run out (non-striker)'?'n':'s';
+      const credit=!wk.startsWith('Run');
+      if(credit)bw.w++;
+      I.bat.get(I[gone]).out=wk.startsWith('Run')?'run out':wk.toLowerCase()+' b '+I.bw;
+    }
+    if(run%2){[I.s,I.n]=[I.n,I.s];if(gone)gone=gone==='s'?'n':'s';}
+    if(gone)I[gone]=null;
+    if(legal){I.b++;bw.b++;
+      if(I.b%6===0){if(!cur.c)bw.m++;[I.s,I.n]=[I.n,I.s];I.last=I.bw;I.bw=null;cur=null;}
+    }
+  }
+  return I;
+}
+
+const done=(I,i)=>I.w>=S.m.players-1||I.b>=S.m.overs*6||(i===1&&I.r>play(S.m.inn[0]).r);
+
+function card(I,team){
+  return `<h2>${esc(team)} batting</h2>`+table(['Batter','R','B','4s','6s','SR'],
+    [...I.bat].map(([n,p])=>[esc(n)+(p.out?` <small>(${esc(p.out)})</small>`:n===I.s?' *':''),p.r,p.b,p.f,p.x,p.b?(p.r*100/p.b).toFixed(1):'-']))
+  +`<p>Extras: ${I.x}</p><h2>Bowling</h2>`+table(['Bowler','O','M','Runs conceded','W','Econ'],
+    [...I.bowl].map(([n,p])=>[esc(n),ov(p.b),p.m,p.r,p.w,p.b?(p.r*6/p.b).toFixed(2):'-']))
+  +`<h2>Over by over</h2>`+table(['Over','Bowler','Balls','Runs','Total'],
+    (()=>{let t=0,w=0;return I.overs.map((o,k)=>{t+=o.r;w+=o.w;return [k+1,esc(o.bowler),o.balls.join(' '),o.r,t+'/'+w]})})());
+}
+
+function points(){
+  const T={};
+  const get=n=>T[n]||(T[n]={p:0,w:0,l:0,t:0,pts:0,rf:0,bf:0,ra:0,ba:0});
+  for(const g of S.res){
+    g.teams.forEach((n,i)=>{
+      const t=get(n),me=g.score[i],op=g.score[1-i];
+      t.p++;t.rf+=me.r;t.bf+=me.b;t.ra+=op.r;t.ba+=op.b;
+      if(me.r>op.r){t.w++;t.pts+=2}else if(me.r<op.r)t.l++;else{t.t++;t.pts++}
+    });
+  }
+  const nrr=t=>(t.bf?t.rf*6/t.bf:0)-(t.ba?t.ra*6/t.ba:0);
+  const rows=Object.entries(T).sort((a,b)=>b[1].pts-a[1].pts||nrr(b[1])-nrr(a[1]));
+  return rows.length?'<h2>Points table</h2>'+table(['Team','P','W','L','T','Pts','NRR'],rows.map(([n,t])=>[esc(n),t.p,t.w,t.l,t.t,t.pts,nrr(t).toFixed(3)])):'';
+}
+
+function dashboard(){
+  const bat={},bowl={};let runs=0,wkts=0;
+  for(const g of S.res){
+    g.score.forEach(s=>runs+=s.r);
+    for(const [n,t,r,b] of g.bat||[]){const p=bat[n+'|'+t]||(bat[n+'|'+t]={n,t,r:0,b:0});p.r+=r;p.b+=b}
+    for(const [n,t,w,r,b] of g.bowl||[]){const p=bowl[n+'|'+t]||(bowl[n+'|'+t]={n,t,w:0,r:0,b:0});p.w+=w;p.r+=r;p.b+=b;wkts+=w}
+  }
+  const top=(o,f)=>Object.values(o).sort(f).slice(0,5);
+  const teams=new Set(S.res.flatMap(g=>g.teams));
+  let h=`<div class="tiles board">${[['Matches',S.res.length],['Teams',teams.size],['Runs',runs],['Bowler wickets',wkts]].map(([k,v])=>`<div><b>${v}</b><br>${k}</div>`).join('')}</div>`;
+  if(!S.res.length)return h+'<p>Finish a match and save the result to fill the dashboard.</p>';
+  h+=points();
+  h+='<h2>Top run scorers</h2>'+table(['Batter','Team','Runs','SR'],top(bat,(a,b)=>b.r-a.r||a.b-b.b).map(p=>[esc(p.n),esc(p.t),p.r,p.b?(p.r*100/p.b).toFixed(1):'-']));
+  h+='<h2>Top wicket takers</h2>'+table(['Bowler','Team','W','Runs conceded','Econ'],top(bowl,(a,b)=>b.w-a.w||a.r-b.r).map(p=>[esc(p.n),esc(p.t),p.w,p.r,p.b?(p.r*6/p.b).toFixed(2):'-']));
+  h+='<h2>Results</h2>'+table(['Match','Scores'],S.res.slice().reverse().map(g=>[esc(g.teams.join(' v ')),g.score.map(s=>s.r).join(' – ')]));
+  return h;
+}
+
+const MMLOGO=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><path d="M100 6 184 34v70c0 46-36 74-84 90-48-16-84-44-84-90V34z" fill="#172554" stroke="#facc15" stroke-width="7"/><g stroke="#e8c98a" stroke-width="10" stroke-linecap="round"><path d="M52 40 100 72M148 40 100 72"/></g><circle cx="100" cy="45" r="15" fill="#dc2626"/><path d="M91 34q9 11 0 22M109 34q-9 11 0 22" fill="none" stroke="#fff" stroke-width="2"/><text x="100" y="130" text-anchor="middle" font-family="Arial Black,Arial" font-weight="900" font-size="60" fill="#facc15">MM</text><text x="100" y="155" text-anchor="middle" font-family="Arial" font-weight="bold" font-size="17" fill="#fff">PREMIER LEAGUE</text></svg>`;
+
+function render(){
+  save();
+  const src=/^data:image\//.test(S.logo||'')?S.logo:'data:image/svg+xml,'+encodeURIComponent(MMLOGO);
+  $('brand').innerHTML=`<img src="${esc(src)}" alt="Tournament logo"><h1>${esc(S.name||'MM Premier League')}</h1>`;
+  const m=S.m,app=$('app');
+  if(!role){app.innerHTML='<p>Loading…</p>';return}
+  if(role==='viewer'){
+    let h='';
+    if(m){
+      const i=m.i,I=play(m.inn[i]),first=i?play(m.inn[0]):null;
+      h=`<div class="board">${esc(m.teams[i])}<br><b>${I.r}/${I.w}</b> in ${ov(I.b)} of ${m.overs} overs<br>Run rate ${I.b?(I.r*6/I.b).toFixed(2):'0.00'}${i?`<br>Target ${first.r+1}`:''}${I.s?'<br>'+esc(I.s)+' on strike':''}${I.bw?'<br>Bowling: '+esc(I.bw):''}${done(I,i)?'<br>Innings over':''}</div>`+card(I,m.teams[i])+(i?card(first,m.teams[0]):'');
+    }
+    app.innerHTML=h+dashboard();return;
+  }
+  if(!m){
+    app.innerHTML=`${dashboard()}
+    <h2>Tournament name</h2><input id="tn" aria-label="Tournament name" value="${esc(S.name||'')}">
+    <label>Tournament logo<input id="logo" type="file" accept="image/*"></label>
+    <h2>New match</h2>
+    <label>Team batting first<input id="a"></label><label>Team bowling first<input id="c"></label>
+    <label>Overs per side<input id="o" type="number" min="1" value="10"></label>
+    <label>Players per side<input id="p" type="number" min="2" value="11"></label>
+    <button class="go" id="start">Start match</button><p id="err" role="alert"></p>`;
+    $('tn').onchange=e=>{S.name=e.target.value.trim();render()};
+    $('logo').onchange=e=>{
+      const f=e.target.files[0];if(!f)return;
+      const rd=new FileReader;
+      rd.onload=()=>{const im=new Image;
+        im.onload=()=>{const k=160/Math.max(im.width,im.height),c=document.createElement('canvas');
+          c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);
+          c.getContext('2d').drawImage(im,0,0,c.width,c.height);S.logo=c.toDataURL('image/png');render()};
+        im.src=rd.result};
+      rd.readAsDataURL(f);
+    };
+    $('start').onclick=()=>{
+      const a=$('a').value.trim(),c=$('c').value.trim(),o=+$('o').value,p=+$('p').value;
+      if(!a||!c||a===c||!(o>=1)||!(p>=2))return $('err').textContent='Enter two different team names, at least 1 over and 2 players.';
+      S.m={teams:[a,c],overs:o,players:p,inn:[[]],i:0};render();
+    };
+    return;
+  }
+  const i=m.i,ev=m.inn[i],I=play(ev),over=done(I,i);
+  const target=i?play(m.inn[0]).r+1:0;
+  let h=`<div class="board">${esc(m.teams[i])}<br><b>${I.r}/${I.w}</b> in ${ov(I.b)} of ${m.overs} overs<br>
+  Run rate ${I.b?(I.r*6/I.b).toFixed(2):'0.00'}${i?`<br>Target ${target}. Need ${Math.max(0,target-I.r)} from ${m.overs*6-I.b} balls`:''}
+  <br>${I.s?esc(I.s)+' on strike':''}${I.n?', '+esc(I.n):''}${I.bw?'<br>Bowling: '+esc(I.bw):''}</div>`;
+  const need=!I.s?['s','Striker’s name']:!I.n?['n','Non-striker’s name']:!I.bw?['bw','Next bowler’s name']:null;
+  if(over){
+    if(!i)h+=`<p><button class="go" id="next">Start second innings</button></p>`;
+    else{const d=I.r-(target-1);
+      h+=`<h2>${d>0?esc(m.teams[1])+' won by '+(m.players-1-I.w)+' wickets':d<0?esc(m.teams[0])+' won by '+(-d)+' runs':'Match tied'}</h2><button class="go" id="fin">Save result to points table</button>`;}
+  }else if(need){
+    h+=`<label>${need[1]}<input id="nm"></label><button class="go" id="add">Add player</button><p id="err" role="alert"></p>`;
+  }else{
+    h+=`<select id="type" aria-label="Delivery type"><option value="">Normal ball</option><option value="wd">Wide</option><option value="nb">No ball</option><option value="b">Bye</option><option value="lb">Leg bye</option></select>
+    <select id="wk" aria-label="Wicket"><option value="">No wicket</option>${['Bowled','Caught','LBW','Stumped','Hit wicket','Run out (striker)','Run out (non-striker)'].map(x=>`<option>${x}</option>`).join('')}</select>
+    <p>Tap runs to record the ball. For wides and no balls, leave out the 1-run penalty.</p>
+    <div class="pad">${[0,1,2,3,4,5,6].map(r=>`<button class="go" data-r="${r}">${r}</button>`).join('')}</div><p id="err" role="alert"></p>`;
+  }
+  h+=`<p><button id="undo">Undo last entry</button> <button class="out" id="quit">Discard match</button></p>`;
+  h+=card(I,m.teams[i]);
+  if(i)h+=`<h2>First innings: ${play(m.inn[0]).r}</h2>`+card(play(m.inn[0]),m.teams[0]);
+  app.innerHTML=h;
+
+  if($('add'))$('add').onclick=()=>{
+    const name=$('nm').value.trim(),slot=need[0];
+    if(!name)return $('err').textContent='Type a name first.';
+    if(slot!=='bw'&&I.bat.has(name))return $('err').textContent='That batter has already batted.';
+    if(slot==='bw'&&name===I.last)return $('err').textContent='A bowler can’t bowl two overs in a row.';
+    ev.push({slot,name});render();
+  };
+  app.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{
+    const type=$('type').value,wk=$('wk').value,run=+b.dataset.r;
+    const ok=!wk||wk.startsWith('Run')||(type===''&&!run)||(type==='wd'&&(wk==='Stumped'||wk==='Hit wicket')&&!run);
+    if(!ok)return $('err').textContent='That wicket isn’t possible with this delivery or run count.';
+    ev.push({run,type,wk});render();
+  });
+  if($('next'))$('next').onclick=()=>{m.inn.push([]);m.i=1;render()};
+  if($('fin'))$('fin').onclick=()=>{
+    const score=m.inn.map(e=>{const x=play(e);return {r:x.r,b:x.w>=m.players-1?m.overs*6:x.b}});
+    const bat=[],bowl=[];
+    m.inn.forEach((e,k)=>{const x=play(e);
+      x.bat.forEach((p,n)=>bat.push([n,m.teams[k],p.r,p.b]));
+      x.bowl.forEach((p,n)=>bowl.push([n,m.teams[1-k],p.w,p.r,p.b]));
+    });
+    S.res.push({teams:m.teams,score,bat,bowl});S.m=null;render();
+  };
+  $('undo').onclick=()=>{
+    if(!ev.length&&i){m.inn.pop();m.i=0}else ev.pop();
+    render();
+  };
+  let sure=false;
+  $('quit').onclick=e=>{if(!sure){sure=true;e.target.textContent='Tap again to discard';return}S.m=null;render()};
+}
+render();
+// 1. Paste your Firebase config over these lines
+const firebaseConfig={
+  apiKey:"AIzaSyDK7OQ846wbgD0GMupmqc-Ey9iOP-3dZ5k",
+  authDomain:"mm-premier-league.firebaseapp.com",
+  projectId:"mm-premier-league",
+  appId:"1:903659097870:web:06ba7b5dd582811689915f"
+};
+function start(){
+  if(!window.firebase||firebaseConfig.apiKey.startsWith('PASTE'))return note('Setup needed: add your Firebase config to this file.');
+  firebase.initializeApp(firebaseConfig);
+  db=firebase.firestore();
+  const ref=db.doc('live/state');
+  if(location.hash!=='#scorer'){
+    role='viewer';render();
+    ref.onSnapshot(s=>{if(s.exists){S=JSON.parse(s.data().json);note('Updates automatically');render()}else note('Scoring has not started yet.')},
+      ()=>note('Live score stopped updating. Reload the page.'));
+    return;
+  }
+  const auth=firebase.auth();
+  auth.onAuthStateChanged(async user=>{
+    if(!user){
+      $('app').innerHTML='<h2>Scorer sign in</h2><label>Email<input id="em" type="email"></label><label>Password<input id="pw" type="password"></label><button id="in">Sign in</button>';
+      $('in').onclick=()=>auth.signInWithEmailAndPassword($('em').value.trim(),$('pw').value).catch(()=>note('Wrong email or password.'));
+      return;
+    }
+    try{
+      const s=await ref.get();
+      if(s.exists&&!S.m&&!S.res.length)S=JSON.parse(s.data().json);
+      ready=true;role='scorer';note('');setInterval(push,5000);render();
+    }catch(e){note('Could not connect. Check your internet and reload.')}
+  });
+}
+start();
+</script>
+</body>
+</html>
